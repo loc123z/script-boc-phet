@@ -125,8 +125,9 @@ end
 -- ==========================================
 -- FAKE SHOP GIFT SYSTEM
 -- ==========================================
-local state = getgenv()._FakeWinterGiftState or { fakeGifts = {}, claimFakeGift = nil, fakeShopEnabled = false, handleFakeShopPurchase = nil }
+local state = getgenv()._FakeWinterGiftState or { fakeGifts = {}, claimFakeGift = nil, fakeShopEnabled = false, handleFakeShopPurchase = nil, fakeOwnedPermFruits = {}, equipFakeSlot2 = nil }
 getgenv()._FakeWinterGiftState = state
+state.fakeOwnedPermFruits = state.fakeOwnedPermFruits or {}
 local fakeGifts = state.fakeGifts -- [uid] = { boxKey, count, senderName, senderUserId, sentAt, message }
 local giftFunction = Net:RemoteFunction("GiftFunction")
 local shopNetwork = Net:RemoteEvent("ShopNetwork")
@@ -251,6 +252,10 @@ local function claimFakeGift(uid)
 		if winterCount then
 			triggerFakeSpin(winterCount, winterCount == 1 and "dragon" or "mythical")
 		else
+			local permFruit = string.match(tostring(data.boxKey or ""), "^Permanent (.+)$")
+			if permFruit then
+				state.fakeOwnedPermFruits[permFruit] = true
+			end
 			addFakeInventoryItem(data.boxKey)
 			pcall(function()
 				Notification.new(("<Color=Green>Claimed <%s>!<Color=/>"):format(tostring(data.boxKey)), 5):Display()
@@ -426,6 +431,10 @@ local function handleFakeShopPurchase(data)
 				Notification.new(("<Color=Green>Successfully gifted <%s> to @%s!<Color=/>"):format(storageName, receiverName), 5):Display()
 			end)
 		elseif action == "Store" then
+			local permFruit = string.match(tostring(storageName), "^Permanent (.+)$")
+			if permFruit then
+				state.fakeOwnedPermFruits[permFruit] = true
+			end
 			addFakeInventoryItem(storageName)
 			pcall(function()
 				Notification.new(("<Color=Green>Stored <%s> in your Inventory!<Color=/>"):format(storageName), 5):Display()
@@ -433,6 +442,10 @@ local function handleFakeShopPurchase(data)
 		elseif winterCount then
 			triggerFakeSpin(winterCount, winterCount == 1 and "dragon" or "mythical")
 		else
+			local permFruit = string.match(tostring(storageName), "^Permanent (.+)$")
+			if permFruit then
+				state.fakeOwnedPermFruits[permFruit] = true
+			end
 			addFakeInventoryItem(storageName)
 			pcall(function()
 				Notification.new(("<Color=Green>Successfully purchased <%s>!<Color=/>"):format(storageName), 5):Display()
@@ -443,9 +456,78 @@ local function handleFakeShopPurchase(data)
 	return true
 end
 
+local function equipFakeSlot2(fruitName, formId)
+	local backpack = LocalPlayer:WaitForChild("Backpack")
+	local char = LocalPlayer.Character
+
+	-- Update Data.DevilFruit so Shop / UI shows it as Equipped
+	pcall(function()
+		local dataFolder = LocalPlayer:FindFirstChild("Data")
+		local df = dataFolder and dataFolder:FindFirstChild("DevilFruit")
+		if df and df:IsA("StringValue") then
+			df.Value = fruitName
+		end
+	end)
+
+	-- Look up real Sprite from ItemConfig
+	local cfg = nil
+	pcall(function()
+		cfg = ItemConfig.tryGet(fruitName, "Moveset") or ItemConfig.tryGet(fruitName, "PhysicalMoveset") or ItemConfig.tryGet(fruitName)
+	end)
+	local sp = cfg and cfg.Display and cfg.Display.Sprite
+
+	-- Remove any previous fake Blox Fruit tool, or replace existing Slot #2 visual
+	local existingFruit = nil
+	for _, container in ipairs({ backpack, char }) do
+		if container then
+			for _, t in ipairs(container:GetChildren()) do
+				if t:IsA("Tool") and t.ToolTip == "Blox Fruit" then
+					existingFruit = t
+					break
+				end
+			end
+		end
+		if existingFruit then break end
+	end
+
+	if existingFruit then
+		local wasEquipped = (existingFruit.Parent == char)
+		existingFruit.Parent = backpack
+		existingFruit.Name = fruitName
+		if sp then
+			existingFruit:SetAttribute("OriginalImage", sp.Image)
+			existingFruit:SetAttribute("ImageRectOffset", sp.ImageRectOffset)
+			existingFruit:SetAttribute("ImageRectSize", sp.ImageRectSize)
+		end
+		if wasEquipped and char then
+			existingFruit.Parent = char
+		end
+	else
+		local tool = Instance.new("Tool")
+		tool.Name = fruitName
+		tool.RequiresHandle = false
+		tool.ToolTip = "Blox Fruit"
+		tool:SetAttribute("FakePermEquip", true)
+		if cfg and cfg.Index and cfg.Index.ItemId then
+			tool:SetAttribute("ItemId", cfg.Index.ItemId)
+		end
+		if sp then
+			tool:SetAttribute("OriginalImage", sp.Image)
+			tool:SetAttribute("ImageRectOffset", sp.ImageRectOffset)
+			tool:SetAttribute("ImageRectSize", sp.ImageRectSize)
+		end
+		tool.Parent = backpack
+	end
+
+	pcall(function()
+		Notification.new(("<Color=Cyan>Equipped %s!<Color=/>"):format(fruitName), 4):Display()
+	end)
+end
+
+state.equipFakeSlot2 = equipFakeSlot2
 state.handleFakeShopPurchase = handleFakeShopPurchase
 
--- Hook GiftFunction:InvokeServer and CommF_:InvokeServer("buyRobuxShop", ...)
+-- Hook GiftFunction:InvokeServer and CommF_:InvokeServer("buyRobuxShop" / "GetFruits" / "SwitchFruit")
 if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
 	if not getgenv()._FakeWinterGiftHookInstalled then
 		getgenv()._FakeWinterGiftHookInstalled = true
@@ -459,10 +541,32 @@ if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" 
 					if type(args) == "table" and args.Context == "Claim" and s and s.fakeGifts[args.UID] then
 						return s.claimFakeGift(args.UID)
 					end
-				elseif self == CommF_ and s and s.fakeShopEnabled and s.handleFakeShopPurchase then
-					local cmd, data = ...
-					if cmd == "buyRobuxShop" then
-						return s.handleFakeShopPurchase(data)
+				elseif self == CommF_ and s then
+					local cmd, arg1, arg2 = ...
+					if cmd == "buyRobuxShop" and s.fakeShopEnabled and s.handleFakeShopPurchase then
+						return s.handleFakeShopPurchase(arg1)
+					elseif cmd == "SwitchFruit" and type(arg1) == "string" and s.fakeOwnedPermFruits and s.fakeOwnedPermFruits[arg1] then
+						task.defer(function()
+							pcall(s.equipFakeSlot2, arg1, arg2)
+						end)
+						return true, nil
+					elseif cmd == "GetFruits" and s.fakeOwnedPermFruits and next(s.fakeOwnedPermFruits) ~= nil then
+						local res = oldNamecall(self, ...)
+						if type(res) == "table" then
+							local cloned = {}
+							for k, v in pairs(res) do
+								if type(v) == "table" and s.fakeOwnedPermFruits[v.Name] then
+									local copy = {}
+									for fk, fv in pairs(v) do copy[fk] = fv end
+									copy.HasPermanent = true
+									cloned[k] = copy
+								else
+									cloned[k] = v
+								end
+							end
+							return cloned
+						end
+						return res
 					end
 				end
 			end
