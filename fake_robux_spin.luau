@@ -238,7 +238,7 @@ local function claimFakeGift(uid)
 
 	addGiftCount(-1)
 
-	-- Close GiftClaimWindow and trigger the real Spinner UI
+	-- Close GiftClaimWindow and trigger Spinner (for Winter boxes) or Inventory add (for other items)
 	task.defer(function()
 		pcall(function()
 			if GiftClaimWindow:IsOpen() then
@@ -246,7 +246,15 @@ local function claimFakeGift(uid)
 			end
 		end)
 		task.wait(0.15)
-		triggerFakeSpin(data.count, data.count == 1 and "dragon" or "mythical")
+		local winterCount = tonumber(string.match(data.boxKey or "", "^x(%d+) Chromatic Winter 2026 Box$"))
+		if winterCount then
+			triggerFakeSpin(winterCount, winterCount == 1 and "dragon" or "mythical")
+		else
+			addFakeInventoryItem(data.boxKey)
+			pcall(function()
+				Notification.new(("<Color=Green>Claimed <%s>!<Color=/>"):format(tostring(data.boxKey)), 5):Display()
+			end)
+		end
 	end)
 
 	return true
@@ -270,10 +278,104 @@ local function addFakeInventoryItem(storageName)
 	end
 end
 
+-- ==========================================
+-- CROSS-CLIENT SYNC (SAME PC MULTI-ACC)
+-- ==========================================
+local SYNC_FILE = "fake_gift_sync.json"
+local seenSyncIds = {}
+
+local function readSyncQueue()
+	if type(isfile) ~= "function" or type(readfile) ~= "function" then
+		return {}
+	end
+	if not isfile(SYNC_FILE) then
+		return {}
+	end
+	local ok, raw = pcall(readfile, SYNC_FILE)
+	if not ok or type(raw) ~= "string" or raw == "" then
+		return {}
+	end
+	local ok2, decoded = pcall(function()
+		return HttpService:JSONDecode(raw)
+	end)
+	if ok2 and type(decoded) == "table" then
+		return decoded
+	end
+	return {}
+end
+
+local function writeSyncQueue(tbl)
+	if type(writefile) ~= "function" then return end
+	local now = os.time()
+	local pruned = {}
+	for _, entry in ipairs(tbl) do
+		if type(entry) == "table" and type(entry.sentAt) == "number" and (now - entry.sentAt) < 120 then
+			table.insert(pruned, entry)
+		end
+	end
+	pcall(writefile, SYNC_FILE, HttpService:JSONEncode(pruned))
+end
+
+local function pushCrossClientGift(data)
+	local queue = readSyncQueue()
+	table.insert(queue, {
+		uid = "SYNC_GIFT_" .. HttpService:GenerateGUID(false),
+		receiverUserId = data.ReceiverUserId,
+		receiverName = data.ReceiverName,
+		storageName = data.StorageName,
+		senderUserId = LocalPlayer.UserId,
+		senderName = LocalPlayer.Name,
+		message = data.Message or ("Gift from @" .. LocalPlayer.Name),
+		sentAt = os.time(),
+	})
+	writeSyncQueue(queue)
+end
+
+local function deliverIncomingSyncGift(entry)
+	if seenSyncIds[entry.uid] then return end
+	seenSyncIds[entry.uid] = true
+
+	-- If already targeting self, it's handled here too
+	local thumbUrl = ("rbxthumb://type=AvatarHeadShot&id=%d&w=150&h=150"):format(entry.senderUserId or 1)
+	task.spawn(function()
+		pcall(function() ContentProvider:PreloadAsync({ thumbUrl }) end)
+	end)
+
+	fakeGifts[entry.uid] = {
+		boxKey = entry.storageName,
+		count = tonumber(string.match(entry.storageName or "", "^x(%d+)")) or 1,
+		senderName = entry.senderName,
+		senderUserId = entry.senderUserId,
+		sentAt = entry.sentAt,
+		message = entry.message,
+	}
+
+	if type(firesignal) == "function" then
+		firesignal(shopNetwork.OnClientEvent, {
+			Context = "GiftsChanged",
+			Added = {
+				[entry.uid] = {
+					s = entry.storageName,
+					u = entry.senderUserId,
+					n = entry.senderName,
+					t = entry.sentAt,
+					m = entry.message,
+				},
+			},
+		})
+	end
+
+	addGiftCount(1)
+	pcall(function()
+		Notification.new(("<Color=Yellow>@%s sent you a gift: <%s>!<Color=/>"):format(tostring(entry.senderName), tostring(entry.storageName)), 6):Display()
+	end)
+end
+
 local function handleFakeShopPurchase(data)
 	local storageName = (type(data) == "table" and data.StorageName) or "Item"
 	local action = type(data) == "table" and data.PurchaseAction or nil
 	local receiverName = type(data) == "table" and data.ReceiverName or nil
+	local receiverUserId = type(data) == "table" and data.ReceiverUserId or nil
 
 	task.defer(function()
 		task.wait(0.35)
@@ -287,6 +389,9 @@ local function handleFakeShopPurchase(data)
 
 		local winterCount = tonumber(string.match(storageName, "^x(%d+) Chromatic Winter 2026 Box$"))
 		if action == "Gift" and receiverName then
+			if receiverUserId then
+				pushCrossClientGift(data)
+			end
 			pcall(function()
 				Notification.new(("<Color=Green>Successfully gifted <%s> to @%s!<Color=/>"):format(storageName, receiverName), 5):Display()
 			end)
@@ -521,7 +626,21 @@ table.insert(connections, UserInputService.InputBegan:Connect(function(input, gp
 	end
 end))
 
+local syncRunning = true
+task.spawn(function()
+	while syncRunning do
+		local queue = readSyncQueue()
+		for _, entry in ipairs(queue) do
+			if type(entry) == "table" and entry.receiverUserId == LocalPlayer.UserId and not seenSyncIds[entry.uid] then
+				pcall(deliverIncomingSyncGift, entry)
+			end
+		end
+		task.wait(0.8)
+	end
+end)
+
 local function cleanup()
+	syncRunning = false
 	for _, conn in ipairs(connections) do
 		pcall(function()
 			conn:Disconnect()
