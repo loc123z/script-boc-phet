@@ -20,6 +20,7 @@ local IdMap = require(ReplicatedStorage:WaitForChild("IdMap"))
 local KEYS = require(ReplicatedStorage:WaitForChild("ItemReplicationService"):WaitForChild("KEYS"))
 local Notification = require(ReplicatedStorage:WaitForChild("Notification"))
 local Sound = require(ReplicatedStorage:WaitForChild("Util"):WaitForChild("Sound"))
+local ConfirmationDialog = require(ReplicatedStorage:WaitForChild("React"):WaitForChild("Components"):WaitForChild("ConfirmationDialog"):WaitForChild("Controller"))
 local GiftClaimWindow = require(ReplicatedStorage:WaitForChild("Controllers"):WaitForChild("UI"):WaitForChild("GiftClaimWindow"))
 
 local BOX_NAME = "PremiumChromaticWinterGacha26"
@@ -309,7 +310,7 @@ local function writeSyncQueue(tbl)
 	local now = os.time()
 	local pruned = {}
 	for _, entry in ipairs(tbl) do
-		if type(entry) == "table" and type(entry.sentAt) == "number" and (now - entry.sentAt) < 120 then
+		if type(entry) == "table" and type(entry.sentAt) == "number" and (now - entry.sentAt) < 600 then
 			table.insert(pruned, entry)
 		end
 	end
@@ -320,8 +321,8 @@ local function pushCrossClientGift(data)
 	local queue = readSyncQueue()
 	table.insert(queue, {
 		uid = "SYNC_GIFT_" .. HttpService:GenerateGUID(false),
-		receiverUserId = data.ReceiverUserId,
-		receiverName = data.ReceiverName,
+		receiverUserId = tonumber(data.ReceiverUserId),
+		receiverName = tostring(data.ReceiverName or ""),
 		storageName = data.StorageName,
 		senderUserId = LocalPlayer.UserId,
 		senderName = LocalPlayer.Name,
@@ -378,18 +379,47 @@ local function handleFakeShopPurchase(data)
 	local receiverUserId = type(data) == "table" and data.ReceiverUserId or nil
 
 	task.defer(function()
-		task.wait(0.35)
-		if type(firesignal) == "function" then
-			pcall(firesignal, MarketplaceService.PromptProductPurchaseFinished, LocalPlayer.UserId, 0, true)
-			pcall(firesignal, MarketplaceService.PromptGamePassPurchaseFinished, LocalPlayer, 0, true)
+		local promptText
+		if action == "Gift" and receiverName then
+			promptText = ("Confirm gifting <%s> to @%s?"):format(storageName, receiverName)
+		elseif action == "Store" then
+			promptText = ("Confirm storing <%s> in your Inventory?"):format(storageName)
+		else
+			promptText = ("Confirm purchasing <%s>?"):format(storageName)
 		end
+
+		local confirmed = nil
+		local okDialog = pcall(function()
+			ConfirmationDialog.new("Confirm Purchase", promptText, function(choice)
+				confirmed = (choice == true)
+			end, "Buy", "Cancel")
+		end)
+
+		if okDialog then
+			while confirmed == nil do
+				task.wait(0.05)
+			end
+		else
+			task.wait(0.35)
+			confirmed = true
+		end
+
+		if type(firesignal) == "function" then
+			pcall(firesignal, MarketplaceService.PromptProductPurchaseFinished, LocalPlayer.UserId, 0, confirmed)
+			pcall(firesignal, MarketplaceService.PromptGamePassPurchaseFinished, LocalPlayer, 0, confirmed)
+		end
+
+		if not confirmed then
+			return
+		end
+
 		pcall(function()
 			Sound:Play("Blox_Purchase_01", nil, nil, nil, 2)
 		end)
 
 		local winterCount = tonumber(string.match(storageName, "^x(%d+) Chromatic Winter 2026 Box$"))
 		if action == "Gift" and receiverName then
-			if receiverUserId then
+			if receiverUserId or receiverName ~= "" then
 				pushCrossClientGift(data)
 			end
 			pcall(function()
@@ -630,9 +660,15 @@ local syncRunning = true
 task.spawn(function()
 	while syncRunning do
 		local queue = readSyncQueue()
+		local myId = LocalPlayer.UserId
+		local myName = string.lower(LocalPlayer.Name)
 		for _, entry in ipairs(queue) do
-			if type(entry) == "table" and entry.receiverUserId == LocalPlayer.UserId and not seenSyncIds[entry.uid] then
-				pcall(deliverIncomingSyncGift, entry)
+			if type(entry) == "table" and not seenSyncIds[entry.uid] then
+				local matchId = (tonumber(entry.receiverUserId) == myId)
+				local matchName = (type(entry.receiverName) == "string" and entry.receiverName ~= "" and string.lower(entry.receiverName) == myName)
+				if matchId or matchName then
+					pcall(deliverIncomingSyncGift, entry)
+				end
 			end
 		end
 		task.wait(0.8)
@@ -652,6 +688,9 @@ local function cleanup()
 	end
 end
 
-closeBtn.Activated:Connect(cleanup)
+-- Clicking X hides the menu (press F7 to show again) so Fake Shop & Gift Sync keep running!
+closeBtn.Activated:Connect(function()
+	screenGui.Enabled = false
+end)
 getgenv()._FakeWinterSpinStop = cleanup
 print("[FakeWinterSpin] Ready! Press F7 to toggle.")
