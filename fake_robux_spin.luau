@@ -9,6 +9,7 @@ local Players = game:GetService("Players")
 local ContentProvider = game:GetService("ContentProvider")
 local CoreGui = game:GetService("CoreGui")
 local HttpService = game:GetService("HttpService")
+local MarketplaceService = game:GetService("MarketplaceService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UserInputService = game:GetService("UserInputService")
 
@@ -16,6 +17,9 @@ local LocalPlayer = Players.LocalPlayer
 local Net = require(ReplicatedStorage:WaitForChild("Modules"):WaitForChild("Net"))
 local ItemConfig = require(ReplicatedStorage:WaitForChild("ItemConfig"))
 local IdMap = require(ReplicatedStorage:WaitForChild("IdMap"))
+local KEYS = require(ReplicatedStorage:WaitForChild("ItemReplicationService"):WaitForChild("KEYS"))
+local Notification = require(ReplicatedStorage:WaitForChild("Notification"))
+local Sound = require(ReplicatedStorage:WaitForChild("Util"):WaitForChild("Sound"))
 local GiftClaimWindow = require(ReplicatedStorage:WaitForChild("Controllers"):WaitForChild("UI"):WaitForChild("GiftClaimWindow"))
 
 local BOX_NAME = "PremiumChromaticWinterGacha26"
@@ -120,11 +124,14 @@ end
 -- ==========================================
 -- FAKE SHOP GIFT SYSTEM
 -- ==========================================
-local state = getgenv()._FakeWinterGiftState or { fakeGifts = {}, claimFakeGift = nil }
+local state = getgenv()._FakeWinterGiftState or { fakeGifts = {}, claimFakeGift = nil, fakeShopEnabled = false, handleFakeShopPurchase = nil }
 getgenv()._FakeWinterGiftState = state
 local fakeGifts = state.fakeGifts -- [uid] = { boxKey, count, senderName, senderUserId, sentAt, message }
 local giftFunction = Net:RemoteFunction("GiftFunction")
 local shopNetwork = Net:RemoteEvent("ShopNetwork")
+local onItemChangedRemote = Net:RemoteEvent("OnItemValueChanged")
+local CommF_ = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("CommF_")
+local fakeInvQty = {}
 
 local function addGiftCount(delta)
 	local cur = LocalPlayer:GetAttribute("GiftCount")
@@ -247,25 +254,88 @@ end
 
 state.claimFakeGift = claimFakeGift
 
--- Hook GiftFunction:InvokeServer so claiming a fake gift does not hit the server
+local function addFakeInventoryItem(storageName)
+	local ok, cfg = pcall(function()
+		return ItemConfig.tryGet(storageName, "Redeemable") or ItemConfig.tryGet(storageName)
+	end)
+	if not ok or not cfg or not cfg.Index or not cfg.Index.ItemId then return end
+	local id = cfg.Index.ItemId
+	fakeInvQty[id] = (fakeInvQty[id] or 0) + 1
+	if type(firesignal) == "function" then
+		pcall(firesignal, onItemChangedRemote.OnClientEvent, {
+			{ Key = KEYS.IS_OWNED, ItemId = id, Value = true },
+			{ Key = KEYS.QUANTITY, ItemId = id, Value = fakeInvQty[id] },
+			{ Key = KEYS.IS_NEW, ItemId = id, Value = true },
+		})
+	end
+end
+
+local function handleFakeShopPurchase(data)
+	local storageName = (type(data) == "table" and data.StorageName) or "Item"
+	local action = type(data) == "table" and data.PurchaseAction or nil
+	local receiverName = type(data) == "table" and data.ReceiverName or nil
+
+	task.defer(function()
+		task.wait(0.35)
+		if type(firesignal) == "function" then
+			pcall(firesignal, MarketplaceService.PromptProductPurchaseFinished, LocalPlayer.UserId, 0, true)
+			pcall(firesignal, MarketplaceService.PromptGamePassPurchaseFinished, LocalPlayer, 0, true)
+		end
+		pcall(function()
+			Sound:Play("Blox_Purchase_01", nil, nil, nil, 2)
+		end)
+
+		local winterCount = tonumber(string.match(storageName, "^x(%d+) Chromatic Winter 2026 Box$"))
+		if action == "Gift" and receiverName then
+			pcall(function()
+				Notification.new(("<Color=Green>Successfully gifted <%s> to @%s!<Color=/>"):format(storageName, receiverName), 5):Display()
+			end)
+		elseif action == "Store" then
+			addFakeInventoryItem(storageName)
+			pcall(function()
+				Notification.new(("<Color=Green>Stored <%s> in your Inventory!<Color=/>"):format(storageName), 5):Display()
+			end)
+		elseif winterCount then
+			triggerFakeSpin(winterCount, winterCount == 1 and "dragon" or "mythical")
+		else
+			addFakeInventoryItem(storageName)
+			pcall(function()
+				Notification.new(("<Color=Green>Successfully purchased <%s>!<Color=/>"):format(storageName), 5):Display()
+			end)
+		end
+	end)
+
+	return true
+end
+
+state.handleFakeShopPurchase = handleFakeShopPurchase
+
+-- Hook GiftFunction:InvokeServer and CommF_:InvokeServer("buyRobuxShop", ...)
 if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
 	if not getgenv()._FakeWinterGiftHookInstalled then
 		getgenv()._FakeWinterGiftHookInstalled = true
 		local oldNamecall
 		oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
 			local method = getnamecallmethod()
-			if not checkcaller() and self == giftFunction and method == "InvokeServer" then
-				local args = ...
+			if not checkcaller() and method == "InvokeServer" then
 				local s = getgenv()._FakeWinterGiftState
-				if type(args) == "table" and args.Context == "Claim" and s and s.fakeGifts[args.UID] then
-					return s.claimFakeGift(args.UID)
+				if self == giftFunction then
+					local args = ...
+					if type(args) == "table" and args.Context == "Claim" and s and s.fakeGifts[args.UID] then
+						return s.claimFakeGift(args.UID)
+					end
+				elseif self == CommF_ and s and s.fakeShopEnabled and s.handleFakeShopPurchase then
+					local cmd, data = ...
+					if cmd == "buyRobuxShop" then
+						return s.handleFakeShopPurchase(data)
+					end
 				end
 			end
 			return oldNamecall(self, ...)
 		end))
 	end
 else
-	warn("[FakeWinterSpin] hookmetamethod unavailable; fake gift claim hook skipped.")
+	warn("[FakeWinterSpin] hookmetamethod unavailable; fake gift/shop hook skipped.")
 end
 
 -- ==========================================
@@ -285,7 +355,7 @@ screenGui.Parent = guiParent
 
 local frame = Instance.new("Frame")
 frame.Name = "MainFrame"
-frame.Size = UDim2.fromOffset(240, 324)
+frame.Size = UDim2.fromOffset(240, 358)
 frame.Position = UDim2.new(0, 22, 0, 110)
 frame.BackgroundColor3 = Color3.fromRGB(16, 20, 32)
 frame.BackgroundTransparency = 0.08
@@ -419,6 +489,28 @@ end)
 
 makeBtn("Quay Nhanh x50 - Full Mythical", 264, Color3.fromRGB(165, 55, 195), function()
 	triggerFakeSpin(50, "mythical")
+end)
+
+local shopBtn
+shopBtn = Instance.new("TextButton")
+shopBtn.Size = UDim2.new(1, -20, 0, 28)
+shopBtn.Position = UDim2.fromOffset(10, 298)
+shopBtn.BackgroundColor3 = state.fakeShopEnabled and Color3.fromRGB(34, 150, 80) or Color3.fromRGB(135, 50, 55)
+shopBtn.BorderSizePixel = 0
+shopBtn.Font = Enum.Font.GothamBold
+shopBtn.TextSize = 11
+shopBtn.TextColor3 = Color3.new(1, 1, 1)
+shopBtn.Text = state.fakeShopEnabled and "Fake Shop Buy/Gift: ON" or "Fake Shop Buy/Gift: OFF"
+shopBtn.Parent = frame
+
+local shopCorner = Instance.new("UICorner")
+shopCorner.CornerRadius = UDim.new(0, 7)
+shopCorner.Parent = shopBtn
+
+shopBtn.Activated:Connect(function()
+	state.fakeShopEnabled = not state.fakeShopEnabled
+	shopBtn.Text = state.fakeShopEnabled and "Fake Shop Buy/Gift: ON" or "Fake Shop Buy/Gift: OFF"
+	shopBtn.BackgroundColor3 = state.fakeShopEnabled and Color3.fromRGB(34, 150, 80) or Color3.fromRGB(135, 50, 55)
 end)
 
 local connections = {}
